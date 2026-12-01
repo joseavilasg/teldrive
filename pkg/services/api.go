@@ -31,6 +31,7 @@ type apiService struct {
 	cnf            *config.ServerCmdConfig
 	cache          cache.Cacher
 	botSelector    tgc.BotSelector
+	botAccess      *tgc.BotAccess
 	events         events.EventBroadcaster
 	channelManager *tgc.ChannelManager
 }
@@ -182,6 +183,7 @@ func NewApiService(db *gorm.DB,
 		cnf:            cnf,
 		cache:          cache,
 		botSelector:    botSelector,
+		botAccess:      tgc.NewBotAccess(cache),
 		events:         events,
 		channelManager: tgc.NewChannelManager(db, cache, &cnf.TG),
 	}

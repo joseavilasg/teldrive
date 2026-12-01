@@ -48,3 +48,8 @@ func KeyShare(shareID string) string {
 func KeyPeer(userID int64) string {
 	return Key("peers", userID)
 }
+
+// Bot Keys
+func KeyBotChannel(botID string, channelID int64) string {
+	return Key("bots", "channel", botID, channelID)
+}

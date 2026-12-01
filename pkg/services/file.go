@@ -259,7 +259,7 @@ func (a *apiService) FilesCreate(ctx context.Context, fileIn *api.File) (*api.Fi
 					return nil, &apiError{err: errors.New("invalid part: part_id cannot be zero"), code: 400}
 				}
 			}
-			
+
 			// Convert uploads to parts
 			for _, upload := range uploads {
 				parts = append(parts, api.Part{
@@ -904,9 +904,8 @@ func (e *extendedService) FilesStream(w http.ResponseWriter, r *http.Request, fi
 
 	w.Header().Set("Content-Disposition", mime.FormatMediaType(disposition, map[string]string{"filename": file.Name}))
 
-	w.WriteHeader(status)
-
 	if r.Method == http.MethodHead {
+		w.WriteHeader(status)
 		return
 	}
 
@@ -923,85 +922,142 @@ func (e *extendedService) FilesStream(w http.ResponseWriter, r *http.Request, fi
 		tokens = tokens[:limit]
 	}
 
+	var channelID int64
+	if file.ChannelId != nil {
+		channelID = *file.ChannelId
+	}
+
 	var (
-		lr     io.ReadCloser
-		client *telegram.Client
-		token  string
+		botToken string
+		botID    string
+		attempt  int
+		lastErr  error
+		opened   bool
 	)
 
-	if len(tokens) == 0 {
-		client, err = tgc.AuthClient(ctx, &e.api.cnf.TG, session.Session, e.api.newMiddlewares(ctx, 5)...)
-		if err != nil {
-			logger.Error("stream.auth_client_failed", zap.Error(err))
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return
+	// The channel is resolved inside the attempt, before any byte reaches the
+	// client, so a bot that cannot read the channel can be replaced here.
+	for attempt < maxBotAttempts {
+		attempt++
+		var (
+			client *telegram.Client
+			token  string
+		)
+
+		if len(tokens) == 0 {
+			client, err = tgc.AuthClient(ctx, &e.api.cnf.TG, session.Session, e.api.newMiddlewares(ctx, 5)...)
+			if err != nil {
+				logger.Error("stream.auth_client_failed", zap.Error(err))
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+		} else {
+			allowed, _ := e.api.botAccess.AllowedBots(ctx, channelID, tokens)
+			if len(allowed) < len(tokens) {
+				logger.Debug("bot.rotation_filtered",
+					zap.Int("bots", len(tokens)),
+					zap.Int("allowed", len(allowed)),
+					zap.Int64("channel_id", channelID))
+			}
+			token, _, err = e.api.botSelector.Next(ctx, tgc.BotOpStream, session.UserId, allowed)
+			if err != nil {
+				logger.Error("stream.bot_selection_failed", zap.Error(err))
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+			client, err = tgc.BotClient(ctx, e.api.db, e.api.cache, &e.api.cnf.TG, token, e.api.newMiddlewares(ctx, 5)...)
+			if err != nil {
+				logger.Error("stream.bot_client_failed", zap.Error(err))
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
 		}
 
-	} else {
-		token, _, err = e.api.botSelector.Next(ctx, tgc.BotOpStream, session.UserId, tokens)
-		if err != nil {
-			logger.Error("stream.bot_selection_failed", zap.Error(err))
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return
+		streamBotID := strconv.FormatInt(session.UserId, 10)
+		if token != "" {
+			streamBotID = tgc.BotIDFromToken(token)
 		}
-		client, err = tgc.BotClient(ctx, e.api.db, e.api.cache, &e.api.cnf.TG, token, e.api.newMiddlewares(ctx, 5)...)
-		if err != nil {
-			logger.Error("stream.bot_client_failed", zap.Error(err))
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return
+		botToken, botID = token, streamBotID
+
+		logger.Debug("stream.started",
+			zap.String("bot", streamBotID),
+			zap.Int("attempt", attempt),
+			zap.Int64("channel_id", channelID),
+			zap.Int64("start", start),
+			zap.Int64("end", end))
+
+		opened, lastErr = runStreamAttempt(ctx, w, contentLength,
+			func() {
+				w.WriteHeader(status)
+				logger.Debug("stream.opened",
+					zap.String("bot", streamBotID),
+					zap.Int("attempt", attempt),
+					zap.Int64("bytes", contentLength))
+			},
+			func(runCtx context.Context, f func(context.Context) error) error {
+				return tgc.RunWithAuth(runCtx, client, token, f)
+			},
+			func(openCtx context.Context) (io.ReadCloser, error) {
+				parts, err := getParts(openCtx, client, e.api.cache, file)
+				if err != nil {
+					logger.Debug("stream.parts_failed",
+						zap.String("bot", streamBotID),
+						zap.Error(err))
+					return nil, err
+				}
+				return reader.NewReader(openCtx,
+					client.API(),
+					e.api.cache,
+					file,
+					parts,
+					start,
+					end,
+					&e.api.cnf.TG,
+					streamBotID,
+				)
+			},
+		)
+
+		if lastErr == nil {
+			break
 		}
+
+		if !opened && token != "" && attempt < maxBotAttempts && tgc.IsBotChannelAccessError(lastErr) {
+			logger.Warn("stream.bot_channel_unreachable",
+				zap.String("bot", streamBotID),
+				zap.Int64("channel_id", channelID),
+				zap.Int("attempt", attempt),
+				zap.Error(lastErr))
+			e.api.botAccess.Block(ctx, streamBotID, channelID)
+			continue
+		}
+		break
 	}
 
-	botID := strconv.FormatInt(session.UserId, 10)
-	if token != "" {
-		parts := strings.Split(token, ":")
-		if len(parts) > 0 {
-			botID = parts[0]
+	if opened {
+		if botToken != "" {
+			e.api.botAccess.Unblock(ctx, botID, channelID)
 		}
+		if lastErr != nil {
+			// The response is already committed, so the client decides whether
+			// to repeat the request.
+			if errors.Is(lastErr, context.Canceled) {
+				logger.Debug("stream.copy_canceled", zap.String("bot", botID))
+				return
+			}
+			logger.Error("stream.copy_failed", zap.String("bot", botID), zap.Error(lastErr))
+		}
+		return
 	}
 
-	if r.Method != http.MethodHead {
-		handleStream := func() error {
-			parts, err := getParts(ctx, client, e.api.cache, file)
-			if err != nil {
-				logger.Error("stream.parts_fetch_failed", zap.Error(err))
-				http.Error(w, err.Error(), http.StatusInternalServerError)
-				return nil
-			}
-
-			lr, err = reader.NewReader(ctx,
-				client.API(),
-				e.api.cache,
-				file,
-				parts,
-				start,
-				end,
-				&e.api.cnf.TG,
-				botID,
-			)
-
-			if err != nil {
-				logger.Error("stream.reader_create_failed", zap.Error(err))
-				http.Error(w, err.Error(), http.StatusInternalServerError)
-				return nil
-			}
-			if lr == nil {
-				logger.Error("stream.reader_nil")
-				http.Error(w, "failed to initialise reader", http.StatusInternalServerError)
-				return nil
-			}
-
-			_, err = io.CopyN(w, lr, contentLength)
-			if err != nil {
-				lr.Close()
-			}
-			return nil
-		}
-
-		tgc.RunWithAuth(ctx, client, token, func(ctx context.Context) error {
-			return handleStream()
-		})
-
+	if lastErr != nil {
+		logger.Error("stream.failed",
+			zap.String("bot", botID),
+			zap.Int64("channel_id", channelID),
+			zap.Int("attempts", attempt),
+			zap.Error(lastErr))
+		w.Header().Del("Content-Range")
+		http.Error(w, "failed to open stream", http.StatusInternalServerError)
 	}
 }
 

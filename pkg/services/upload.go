@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"io"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/tgdrive/teldrive/internal/api"
@@ -34,6 +33,11 @@ var (
 	saltLength      = 32
 	ErrUploadFailed = errors.New("upload failed")
 )
+
+// maxBotAttempts bounds how many bots one upload request may try. The retry
+// only replaces a bot that cannot reach the channel, before any byte of the
+// body is read.
+const maxBotAttempts = 2
 
 func (a *apiService) UploadsDelete(ctx context.Context, params api.UploadsDeleteParams) error {
 	if err := a.db.Where("upload_id = ?", params.ID).Delete(&models.Upload{}).Error; err != nil {
@@ -104,7 +108,9 @@ func (a *apiService) prepareEncryption(params *api.UploadsUploadParams, fileStre
 	return fileStream, fileSize, salt, nil
 }
 
-func (a *apiService) getUploadClient(ctx context.Context, userId int64) (*telegram.Client, string, int, string, error) {
+func (a *apiService) getUploadClient(ctx context.Context, userId, channelId int64) (*telegram.Client, string, int, string, error) {
+	logger := logging.Component("UPLOAD")
+
 	tokens, err := a.channelManager.BotTokens(ctx, userId)
 	if err != nil {
 		return nil, "", 0, "", err
@@ -118,7 +124,15 @@ func (a *apiService) getUploadClient(ctx context.Context, userId int64) (*telegr
 		return client, "", 0, strconv.FormatInt(userId, 10), nil
 	}
 
-	token, index, err := a.botSelector.Next(ctx, tgc.BotOpUpload, userId, tokens)
+	allowed, indexes := a.botAccess.AllowedBots(ctx, channelId, tokens)
+	if len(allowed) < len(tokens) {
+		logger.Debug("bot.rotation_filtered",
+			zap.Int("bots", len(tokens)),
+			zap.Int("allowed", len(allowed)),
+			zap.Int64("channel_id", channelId))
+	}
+
+	token, position, err := a.botSelector.Next(ctx, tgc.BotOpUpload, userId, allowed)
 	if err != nil {
 		return nil, "", 0, "", err
 	}
@@ -126,13 +140,13 @@ func (a *apiService) getUploadClient(ctx context.Context, userId int64) (*telegr
 	if err != nil {
 		return nil, "", 0, "", err
 	}
-	return client, token, index, strings.Split(token, ":")[0], nil
+	return client, token, indexes[position], tgc.BotIDFromToken(token), nil
 }
 
 func (a *apiService) uploadToTelegram(ctx context.Context, client *tg.Client, channelId int64, params *api.UploadsUploadParams, fileStream io.Reader, fileSize int64, logger *zap.Logger) (*tg.Message, error) {
 	channel, err := tgc.GetChannelById(ctx, client, channelId)
 	if err != nil {
-		return nil, err
+		return nil, &channelAccessError{err: err}
 	}
 
 	u := uploader.NewUploader(client).WithThreads(a.cnf.TG.Uploads.Threads).WithPartSize(512 * 1024)
@@ -204,16 +218,6 @@ func (a *apiService) UploadsUpload(ctx context.Context, req *api.UploadsUploadRe
 		channelId = params.ChannelId.Value
 	}
 
-	client, token, index, channelUser, err := a.getUploadClient(ctx, userId)
-	if err != nil {
-		return nil, &apiError{err: err}
-	}
-
-	logger.Debug("upload.started", zap.String("bot", channelUser), zap.Int("bot_no", index), zap.Int64("size", params.ContentLength))
-
-	uploadPool := pool.NewPool(client, int64(a.cnf.TG.PoolSize), a.newMiddlewares(ctx, a.cnf.TG.Uploads.MaxRetries)...)
-	defer func() { uploadPool.Close() }()
-
 	var out api.UploadPart
 	// Compute BLAKE3 block hashes on plaintext BEFORE encryption
 	var blockHasher *hash.BlockHasher
@@ -224,16 +228,91 @@ func (a *apiService) UploadsUpload(ctx context.Context, req *api.UploadsUploadRe
 		reader = io.TeeReader(req.Content.Data, blockHasher)
 	}
 
-	err = tgc.RunWithAuth(ctx, client, token, func(ctx context.Context) error {
+	var (
+		botToken string
+		botID    string
+		botIndex int
+		attempt  int
+		lastErr  error
+	)
+
+	for attempt < maxBotAttempts {
+		attempt++
+		client, token, index, channelUser, err := a.getUploadClient(ctx, userId, channelId)
+		if err != nil {
+			logger.Error("upload.client_failed", zap.Int("attempt", attempt), zap.Error(err))
+			return nil, &apiError{err: err}
+		}
+		botToken, botID, botIndex = token, channelUser, index
+
+		logger.Debug("upload.started",
+			zap.String("bot", channelUser),
+			zap.Int("bot_no", index),
+			zap.Int("attempt", attempt),
+			zap.Int64("size", params.ContentLength))
+
+		out, lastErr = a.uploadPart(ctx, client, token, userId, channelId, &params, reader, blockHasher, logger)
+		if lastErr == nil {
+			break
+		}
+
+		if token != "" && attempt < maxBotAttempts && canRetryWithAnotherBot(lastErr) {
+			logger.Warn("upload.bot_channel_unreachable",
+				zap.String("bot", channelUser),
+				zap.Int("bot_no", index),
+				zap.Int64("channel_id", channelId),
+				zap.Int("attempt", attempt),
+				zap.Error(lastErr))
+			a.botAccess.Block(ctx, channelUser, channelId)
+			continue
+		}
+		break
+	}
+
+	if lastErr != nil {
+		logger.Error("upload.failed", zap.String("file_name", params.FileName),
+			zap.String("part_name", params.PartName),
+			zap.Int("part_no", params.PartNo),
+			zap.String("bot", botID),
+			zap.Int("bot_no", botIndex),
+			zap.Int("attempts", attempt),
+			zap.Error(lastErr))
+		return nil, &apiError{err: lastErr}
+	}
+
+	if botToken != "" {
+		a.botAccess.Unblock(ctx, botID, channelId)
+	}
+
+	logger.Debug("upload.complete",
+		zap.Int("message_id", out.PartId),
+		zap.Int64("final_size", out.Size),
+		zap.Bool("encrypted", out.Encrypted),
+		zap.String("bot", botID),
+		zap.Int("bot_no", botIndex),
+		zap.Int("attempts", attempt))
+	return &out, nil
+}
+
+// uploadPart uploads one part with the given bot client. The upload pool lives
+// here because a retry with another bot needs a fresh client.
+func (a *apiService) uploadPart(ctx context.Context, client *telegram.Client, token string, userId, channelId int64,
+	params *api.UploadsUploadParams, reader io.Reader, blockHasher *hash.BlockHasher, logger *zap.Logger) (api.UploadPart, error) {
+
+	uploadPool := pool.NewPool(client, int64(a.cnf.TG.PoolSize), a.newMiddlewares(ctx, a.cnf.TG.Uploads.MaxRetries)...)
+	defer uploadPool.Close()
+
+	var out api.UploadPart
+	err := tgc.RunWithAuth(ctx, client, token, func(ctx context.Context) error {
 
 		client := uploadPool.Default(ctx)
 
-		fileStream, fileSize, salt, err := a.prepareEncryption(&params, reader, params.ContentLength, logger)
+		fileStream, fileSize, salt, err := a.prepareEncryption(params, reader, params.ContentLength, logger)
 		if err != nil {
 			return err
 		}
 
-		message, err := a.uploadToTelegram(ctx, client, channelId, &params, fileStream, fileSize, logger)
+		message, err := a.uploadToTelegram(ctx, client, channelId, params, fileStream, fileSize, logger)
 
 		if err != nil {
 			return err
@@ -279,14 +358,23 @@ func (a *apiService) UploadsUpload(ctx context.Context, req *api.UploadsUploadRe
 		return nil
 	})
 
-	if err != nil {
-		logger.Error("upload.failed", zap.String("file_name", params.FileName),
-			zap.String("part_name", params.PartName),
-			zap.Int("part_no", params.PartNo), zap.Error(err))
-		return nil, &apiError{err: err}
-	}
-	logger.Debug("upload.complete", zap.Int("message_id", out.PartId), zap.Int64("final_size", out.Size), zap.Bool("encrypted", out.Encrypted))
-	return &out, nil
+	return out, err
+}
+
+// channelAccessError marks a failure to resolve the storage channel with the
+// selected bot. It is raised before any byte of the request body is read, which
+// is what makes a retry with another bot safe.
+type channelAccessError struct{ err error }
+
+func (e *channelAccessError) Error() string { return e.err.Error() }
+
+func (e *channelAccessError) Unwrap() error { return e.err }
+
+// canRetryWithAnotherBot reports whether the failure happened while resolving
+// the channel, before the request body was consumed.
+func canRetryWithAnotherBot(err error) bool {
+	var chErr *channelAccessError
+	return errors.As(err, &chErr) && tgc.IsBotChannelAccessError(chErr.err)
 }
 
 func msgDocument(m tg.MessageClass) (*tg.Document, bool) {
