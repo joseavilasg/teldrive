@@ -70,7 +70,7 @@ func createSession(db *gorm.DB) (string, error) {
 	return auth.Encode(testJWTSecret, claims)
 }
 
-func newTestApiService(db *gorm.DB) api.Handler {
+func newTestApiServiceWithCache(db *gorm.DB) (api.Handler, cache.Cacher) {
 	cnf := &config.ServerCmdConfig{
 		JWT: config.JWTConfig{
 			Secret:       testJWTSecret,
@@ -83,8 +83,13 @@ func newTestApiService(db *gorm.DB) api.Handler {
 			},
 		},
 	}
-	c := cache.NewCache(context.Background(), config.CacheConfig{}.MaxSize, nil,nil)
+	c := cache.NewCache(context.Background(), config.CacheConfig{}.MaxSize, nil, nil)
 	botSelector := tgc.NewBotSelector(nil)
 	ev := events.NewBroadcaster(context.Background(), db, nil, time.Duration(10*time.Second), events.BroadcasterConfig{}, zap.NewNop())
-	return services.NewApiService(db, cnf, c, botSelector, ev)
+	return services.NewApiService(db, cnf, c, botSelector, ev), c
+}
+
+func newTestApiService(db *gorm.DB) api.Handler {
+	service, _ := newTestApiServiceWithCache(db)
+	return service
 }

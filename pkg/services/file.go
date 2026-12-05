@@ -351,6 +351,9 @@ func (a *apiService) FilesCreate(ctx context.Context, fileIn *api.File) (*api.Fi
 		return nil, &apiError{err: err}
 	}
 
+	// The upsert keeps the row ID, so a replaced file must drop the old metadata and part caches.
+	a.invalidateFileCache(ctx, fileDB.ID, fileDB.Parts != nil && len(*fileDB.Parts) > 0)
+
 	if fileDB.ParentId != nil {
 		parentID = fileDB.ParentId
 	}
@@ -770,12 +773,7 @@ func (a *apiService) FilesUpdate(ctx context.Context, req *api.FileUpdate, param
 		return nil, &apiError{err: err}
 	}
 
-	keys := []string{cache.KeyFile(params.ID)}
-	if len(req.Parts) > 0 {
-		keys = append(keys, cache.KeyFileMessages(params.ID))
-		a.cache.DeletePattern(ctx, cache.KeyFileLocationPattern(params.ID))
-	}
-	a.cache.Delete(ctx, keys...)
+	a.invalidateFileCache(ctx, params.ID, len(req.Parts) > 0)
 
 	var parentID string
 	if file.ParentId != nil {
@@ -789,6 +787,16 @@ func (a *apiService) FilesUpdate(ctx context.Context, req *api.FileUpdate, param
 		ParentID: parentID,
 	})
 	return mapper.ToFileOut(file), nil
+}
+
+// invalidateFileCache drops the metadata and, when the file has parts, the part and location entries.
+func (a *apiService) invalidateFileCache(ctx context.Context, fileID string, hasParts bool) {
+	keys := []string{cache.KeyFile(fileID)}
+	if hasParts {
+		keys = append(keys, cache.KeyFileMessages(fileID))
+		a.cache.DeletePattern(ctx, cache.KeyFileLocationPattern(fileID))
+	}
+	a.cache.Delete(ctx, keys...)
 }
 
 func (e *extendedService) FilesStream(w http.ResponseWriter, r *http.Request, fileId string, userId int64) {
